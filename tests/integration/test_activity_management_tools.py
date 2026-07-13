@@ -3,10 +3,14 @@ Integration tests for activity_management module MCP tools
 
 Tests activity management tools using FastMCP integration with mocked Garmin API responses.
 """
+import copy
+import hashlib
 import json
+import stat
 import pytest
 from unittest.mock import Mock
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
 
 from garmin_mcp import activity_management
 from tests.fixtures.garmin_responses import (
@@ -17,6 +21,75 @@ from tests.fixtures.garmin_responses import (
     MOCK_ACTIVITY_COUNT,
     MOCK_ACTIVITY_TYPES,
 )
+
+
+def _canonical_sha256(payload):
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _sample_exercise_sets_payload():
+    return {
+        "activityId": 12345678901,
+        "exerciseSets": [
+            {
+                "exercises": [
+                    {
+                        "category": "UNKNOWN",
+                        "name": None,
+                        "probability": 99.6,
+                    }
+                ],
+                "duration": 57.473,
+                "repetitionCount": 11,
+                "weight": 0.0,
+                "setType": "ACTIVE",
+                "startTime": "2026-06-24T05:19:50.0",
+                "messageIndex": 0,
+            },
+            {
+                "exercises": [],
+                "duration": 103.865,
+                "repetitionCount": None,
+                "weight": None,
+                "setType": "REST",
+                "startTime": "2026-06-24T05:20:47.0",
+                "messageIndex": 1,
+            },
+            {
+                "exercises": [
+                    {
+                        "category": "BENCH_PRESS",
+                        "name": None,
+                        "probability": 74.6,
+                    }
+                ],
+                "duration": 46.339,
+                "repetitionCount": 8,
+                "weight": 60000.0,
+                "setType": "ACTIVE",
+                "startTime": "2026-06-24T05:55:48.0",
+                "messageIndex": 30,
+            },
+        ],
+    }
+
+
+def _exercise_name_changes():
+    return [
+        {
+            "set_index": 0,
+            "exercise_index": 0,
+            "category": "PULL_UP",
+            "name": "PULL_UP",
+        },
+        {
+            "set_index": 2,
+            "exercise_index": 0,
+            "category": "BENCH_PRESS",
+            "name": "BARBELL_BENCH_PRESS",
+        },
+    ]
 
 
 @pytest.fixture
@@ -586,6 +659,291 @@ async def test_get_activity_exercise_sets_tool(app_with_activity_management, moc
     # Verify
     assert result is not None
     mock_garmin_client.get_activity_exercise_sets.assert_called_once_with(activity_id)
+
+
+@pytest.mark.asyncio
+async def test_preview_activity_exercise_name_changes_does_not_call_setter(
+    app_with_activity_management, mock_garmin_client
+):
+    """Preview returns a hash and diff without writing exercise sets."""
+    payload = _sample_exercise_sets_payload()
+    mock_garmin_client.get_activity_exercise_sets.return_value = payload
+
+    result = await app_with_activity_management.call_tool(
+        "preview_activity_exercise_name_changes",
+        {
+            "activity_id": 12345678901,
+            "changes": _exercise_name_changes(),
+        },
+    )
+
+    data = json.loads(result[0][0].text)
+    assert data["success"] is True
+    assert data["payload_sha256"] == _canonical_sha256(payload)
+    assert data["changed_count"] == 2
+    assert data["diff"][0]["before"] == {"category": "UNKNOWN", "name": None}
+    assert data["diff"][0]["after"] == {"category": "PULL_UP", "name": "PULL_UP"}
+    mock_garmin_client.get_activity_exercise_sets.assert_called_once_with(12345678901)
+    mock_garmin_client.set_activity_exercise_sets.assert_not_called()
+    assert payload == _sample_exercise_sets_payload()
+
+
+@pytest.mark.asyncio
+async def test_apply_activity_exercise_name_changes_calls_setter_once_and_preserves_fields(
+    app_with_activity_management, mock_garmin_client, tmp_path, monkeypatch
+):
+    """Apply writes a full transformed payload and preserves non-name fields."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    payload = _sample_exercise_sets_payload()
+    changes = _exercise_name_changes()
+    expected_payload = copy.deepcopy(payload)
+    expected_payload["exerciseSets"][0]["exercises"][0]["category"] = "PULL_UP"
+    expected_payload["exerciseSets"][0]["exercises"][0]["name"] = "PULL_UP"
+    expected_payload["exerciseSets"][2]["exercises"][0]["category"] = "BENCH_PRESS"
+    expected_payload["exerciseSets"][2]["exercises"][0]["name"] = "BARBELL_BENCH_PRESS"
+    mock_garmin_client.get_activity_exercise_sets.side_effect = [
+        payload,
+        expected_payload,
+    ]
+
+    result = await app_with_activity_management.call_tool(
+        "apply_activity_exercise_name_changes",
+        {
+            "activity_id": 12345678901,
+            "changes": changes,
+            "expected_payload_sha256": _canonical_sha256(payload),
+            "confirm": True,
+        },
+    )
+
+    data = json.loads(result[0][0].text)
+    assert data["success"] is True
+    assert data["verification"]["verified"] is True
+    mock_garmin_client.set_activity_exercise_sets.assert_called_once()
+    called_activity_id, called_payload = (
+        mock_garmin_client.set_activity_exercise_sets.call_args.args
+    )
+    assert called_activity_id == 12345678901
+    assert called_payload == expected_payload
+    assert (
+        called_payload["exerciseSets"][0]["duration"]
+        == payload["exerciseSets"][0]["duration"]
+    )
+    assert called_payload["exerciseSets"][0]["repetitionCount"] == 11
+    assert called_payload["exerciseSets"][0]["weight"] == 0.0
+    assert called_payload["exerciseSets"][0]["setType"] == "ACTIVE"
+    assert called_payload["exerciseSets"][1] == payload["exerciseSets"][1]
+
+    backup_path = tmp_path / ".local" / "share" / "garmin-mcp" / "backups"
+    backups = list(backup_path.glob("12345678901-*.json"))
+    assert len(backups) == 1
+    assert stat.S_IMODE(backups[0].stat().st_mode) == 0o600
+    assert json.loads(backups[0].read_text()) == payload
+
+
+@pytest.mark.asyncio
+async def test_apply_activity_exercise_name_changes_creates_backup_before_setter(
+    app_with_activity_management, mock_garmin_client, tmp_path, monkeypatch
+):
+    """The original payload is backed up before the Garmin setter is invoked."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    payload = _sample_exercise_sets_payload()
+    changed_payload = copy.deepcopy(payload)
+    changed_payload["exerciseSets"][0]["exercises"][0]["category"] = "PULL_UP"
+    changed_payload["exerciseSets"][0]["exercises"][0]["name"] = "PULL_UP"
+    mock_garmin_client.get_activity_exercise_sets.side_effect = [
+        payload,
+        changed_payload,
+    ]
+
+    def assert_backup_exists_before_setter(_activity_id, _payload):
+        backup_dir = tmp_path / ".local" / "share" / "garmin-mcp" / "backups"
+        backups = list(backup_dir.glob("12345678901-*.json"))
+        assert len(backups) == 1
+        assert json.loads(backups[0].read_text()) == payload
+
+    mock_garmin_client.set_activity_exercise_sets.side_effect = (
+        assert_backup_exists_before_setter
+    )
+
+    result = await app_with_activity_management.call_tool(
+        "apply_activity_exercise_name_changes",
+        {
+            "activity_id": 12345678901,
+            "changes": [_exercise_name_changes()[0]],
+            "expected_payload_sha256": _canonical_sha256(payload),
+            "confirm": True,
+        },
+    )
+
+    data = json.loads(result[0][0].text)
+    assert data["success"] is True
+    mock_garmin_client.set_activity_exercise_sets.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_apply_activity_exercise_name_changes_puts_exercise_sets_without_setter(
+    tmp_path, monkeypatch
+):
+    """Clients without a library setter fall back to the exerciseSets endpoint."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    payload = _sample_exercise_sets_payload()
+    changed_payload = copy.deepcopy(payload)
+    changed_payload["exerciseSets"][0]["exercises"][0]["category"] = "PULL_UP"
+    changed_payload["exerciseSets"][0]["exercises"][0]["name"] = "PULL_UP"
+    garmin_client = Mock(spec=["get_activity_exercise_sets", "garmin_connect_activity", "client"])
+    garmin_client.garmin_connect_activity = "/activity-service/activity"
+    garmin_client.client = Mock()
+    garmin_client.get_activity_exercise_sets.side_effect = [
+        payload,
+        changed_payload,
+    ]
+
+    activity_management.configure(garmin_client)
+    app = FastMCP("Test Activity Management")
+    app = activity_management.register_tools(app)
+
+    result = await app.call_tool(
+        "apply_activity_exercise_name_changes",
+        {
+            "activity_id": 12345678901,
+            "changes": [_exercise_name_changes()[0]],
+            "expected_payload_sha256": _canonical_sha256(payload),
+            "confirm": True,
+        },
+    )
+
+    data = json.loads(result[0][0].text)
+    assert data["success"] is True
+    garmin_client.client.put.assert_called_once_with(
+        "connectapi",
+        "/activity-service/activity/12345678901/exerciseSets",
+        json=changed_payload,
+        api=True,
+    )
+
+
+@pytest.mark.asyncio
+async def test_preview_activity_exercise_name_changes_rejects_invalid_index(
+    app_with_activity_management, mock_garmin_client
+):
+    """Bad indices are rejected and the setter is not called."""
+    payload = _sample_exercise_sets_payload()
+    mock_garmin_client.get_activity_exercise_sets.return_value = payload
+
+    result = await app_with_activity_management.call_tool(
+        "preview_activity_exercise_name_changes",
+        {
+            "activity_id": 12345678901,
+            "changes": [
+                {
+                    "set_index": 99,
+                    "exercise_index": 0,
+                    "category": "PULL_UP",
+                    "name": "PULL_UP",
+                }
+            ],
+        },
+    )
+
+    data = json.loads(result[0][0].text)
+    assert data["success"] is False
+    assert "out of range" in data["error"]
+    mock_garmin_client.set_activity_exercise_sets.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_preview_activity_exercise_name_changes_rejects_empty_changes(
+    app_with_activity_management, mock_garmin_client
+):
+    """Empty changes are rejected."""
+    mock_garmin_client.get_activity_exercise_sets.return_value = (
+        _sample_exercise_sets_payload()
+    )
+
+    result = await app_with_activity_management.call_tool(
+        "preview_activity_exercise_name_changes",
+        {"activity_id": 12345678901, "changes": []},
+    )
+
+    data = json.loads(result[0][0].text)
+    assert data["success"] is False
+    assert "non-empty list" in data["error"]
+    mock_garmin_client.set_activity_exercise_sets.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_apply_activity_exercise_name_changes_confirm_false_does_not_write(
+    app_with_activity_management, mock_garmin_client
+):
+    """confirm=false is a no-op and does not fetch or write."""
+    result = await app_with_activity_management.call_tool(
+        "apply_activity_exercise_name_changes",
+        {
+            "activity_id": 12345678901,
+            "changes": _exercise_name_changes(),
+            "expected_payload_sha256": "unused",
+            "confirm": False,
+        },
+    )
+
+    data = json.loads(result[0][0].text)
+    assert data["success"] is False
+    assert data["confirmed"] is False
+    mock_garmin_client.get_activity_exercise_sets.assert_not_called()
+    mock_garmin_client.set_activity_exercise_sets.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_apply_activity_exercise_name_changes_rejects_stale_hash(
+    app_with_activity_management, mock_garmin_client, tmp_path, monkeypatch
+):
+    """A mismatched expected hash rejects the update before backup and setter."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    payload = _sample_exercise_sets_payload()
+    mock_garmin_client.get_activity_exercise_sets.return_value = payload
+
+    result = await app_with_activity_management.call_tool(
+        "apply_activity_exercise_name_changes",
+        {
+            "activity_id": 12345678901,
+            "changes": _exercise_name_changes(),
+            "expected_payload_sha256": "not-the-current-hash",
+            "confirm": True,
+        },
+    )
+
+    data = json.loads(result[0][0].text)
+    assert data["success"] is False
+    assert "stale update" in data["error"]
+    assert data["current_payload_sha256"] == _canonical_sha256(payload)
+    assert not (tmp_path / ".local" / "share" / "garmin-mcp" / "backups").exists()
+    mock_garmin_client.set_activity_exercise_sets.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_apply_activity_exercise_name_changes_does_not_mask_garmin_errors(
+    app_with_activity_management, mock_garmin_client, tmp_path, monkeypatch
+):
+    """Garmin setter errors propagate instead of being converted to strings."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    payload = _sample_exercise_sets_payload()
+    mock_garmin_client.get_activity_exercise_sets.return_value = payload
+    mock_garmin_client.set_activity_exercise_sets.side_effect = RuntimeError(
+        "Garmin API failed"
+    )
+
+    with pytest.raises(ToolError, match="Garmin API failed") as exc:
+        await app_with_activity_management.call_tool(
+            "apply_activity_exercise_name_changes",
+            {
+                "activity_id": 12345678901,
+                "changes": [_exercise_name_changes()[0]],
+                "expected_payload_sha256": _canonical_sha256(payload),
+                "confirm": True,
+            },
+        )
+    assert isinstance(exc.value.__cause__, RuntimeError)
 
 
 @pytest.mark.asyncio

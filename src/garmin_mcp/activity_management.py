@@ -1,9 +1,15 @@
 """
 Activity Management functions for Garmin Connect MCP Server
 """
+import copy
 import json
 import datetime
+import hashlib
+import os
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
+
+from mcp.types import ToolAnnotations
 
 # The garmin_client will be set by the main file
 garmin_client = None
@@ -41,6 +47,185 @@ def _update_activity_summary(activity_id: int, fields: Dict[str, Any]) -> Any:
     sidesteps it.
     """
     return _put_activity_update(activity_id, {"summaryDTO": fields})
+
+
+def _canonical_json(payload: Dict[str, Any]) -> str:
+    """Serialize payload in a stable form for optimistic-lock hashes."""
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"))
+
+
+def _payload_sha256(payload: Dict[str, Any]) -> str:
+    return hashlib.sha256(_canonical_json(payload).encode("utf-8")).hexdigest()
+
+
+def _validate_exercise_name_changes(
+    payload: Dict[str, Any], changes: List[Dict[str, Any]]
+) -> None:
+    """Validate change shape and target indices without validating Garmin enums."""
+    if not isinstance(changes, list) or not changes:
+        raise ValueError("changes must be a non-empty list")
+
+    exercise_sets = payload.get("exerciseSets")
+    if not isinstance(exercise_sets, list):
+        raise ValueError("payload must contain an exerciseSets list")
+
+    for position, change in enumerate(changes):
+        if not isinstance(change, dict):
+            raise ValueError(f"changes[{position}] must be an object")
+
+        missing = {
+            "set_index",
+            "exercise_index",
+            "category",
+            "name",
+        } - change.keys()
+        if missing:
+            missing_fields = ", ".join(sorted(missing))
+            raise ValueError(f"changes[{position}] missing fields: {missing_fields}")
+
+        set_index = change["set_index"]
+        exercise_index = change["exercise_index"]
+        category = change["category"]
+        name = change["name"]
+
+        if (
+            not isinstance(set_index, int)
+            or isinstance(set_index, bool)
+            or set_index < 0
+        ):
+            raise ValueError(
+                f"changes[{position}].set_index must be a non-negative integer"
+            )
+        if (
+            not isinstance(exercise_index, int)
+            or isinstance(exercise_index, bool)
+            or exercise_index < 0
+        ):
+            raise ValueError(
+                f"changes[{position}].exercise_index must be a non-negative integer"
+            )
+        if not isinstance(category, str) or not category.strip():
+            raise ValueError(f"changes[{position}].category must be a non-empty string")
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"changes[{position}].name must be a non-empty string")
+
+        if set_index >= len(exercise_sets):
+            raise ValueError(
+                f"changes[{position}].set_index {set_index} out of range "
+                f"for {len(exercise_sets)} exercise sets"
+            )
+
+        exercises = exercise_sets[set_index].get("exercises")
+        if not isinstance(exercises, list):
+            raise ValueError(f"exerciseSets[{set_index}].exercises must be a list")
+        if exercise_index >= len(exercises):
+            raise ValueError(
+                f"changes[{position}].exercise_index {exercise_index} out of range "
+                f"for {len(exercises)} exercises in set {set_index}"
+            )
+
+
+def _apply_exercise_name_changes(
+    payload: Dict[str, Any], changes: List[Dict[str, Any]]
+) -> tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    """Return a changed deepcopy and a before/after diff."""
+    _validate_exercise_name_changes(payload, changes)
+    changed_payload = copy.deepcopy(payload)
+    diff = []
+
+    for change in changes:
+        set_index = change["set_index"]
+        exercise_index = change["exercise_index"]
+        exercise = changed_payload["exerciseSets"][set_index]["exercises"][
+            exercise_index
+        ]
+        before = {
+            "category": exercise.get("category"),
+            "name": exercise.get("name"),
+        }
+        after = {
+            "category": change["category"],
+            "name": change["name"],
+        }
+        exercise["category"] = change["category"]
+        exercise["name"] = change["name"]
+        diff.append(
+            {
+                "set_index": set_index,
+                "exercise_index": exercise_index,
+                "before": before,
+                "after": after,
+            }
+        )
+
+    return changed_payload, diff
+
+
+def _verify_exercise_name_changes(
+    payload: Dict[str, Any], diff: List[Dict[str, Any]]
+) -> Dict[str, Any]:
+    verification = []
+    all_verified = True
+
+    try:
+        for item in diff:
+            set_index = item["set_index"]
+            exercise_index = item["exercise_index"]
+            exercise = payload["exerciseSets"][set_index]["exercises"][exercise_index]
+            actual = {
+                "category": exercise.get("category"),
+                "name": exercise.get("name"),
+            }
+            expected = item["after"]
+            matches = actual == expected
+            all_verified = all_verified and matches
+            verification.append(
+                {
+                    "set_index": set_index,
+                    "exercise_index": exercise_index,
+                    "expected": expected,
+                    "actual": actual,
+                    "matches": matches,
+                }
+            )
+    except (KeyError, IndexError, TypeError) as exc:
+        return {
+            "verified": False,
+            "error": f"Unable to verify updated exercise sets: {exc}",
+            "items": verification,
+        }
+
+    return {"verified": all_verified, "items": verification}
+
+
+def _write_exercise_sets_backup(activity_id: int, payload: Dict[str, Any]) -> str:
+    backup_dir = Path.home() / ".local" / "share" / "garmin-mcp" / "backups"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    timestamp = datetime.datetime.now(datetime.timezone.utc).strftime(
+        "%Y%m%dT%H%M%S.%fZ"
+    )
+    backup_path = backup_dir / f"{activity_id}-{timestamp}.json"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    fd = os.open(backup_path, flags, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as backup_file:
+        json.dump(payload, backup_file, indent=2, sort_keys=True)
+        backup_file.write("\n")
+    return str(backup_path)
+
+
+def _set_activity_exercise_sets(activity_id: int, payload: Dict[str, Any]) -> Any:
+    setter = getattr(garmin_client, "set_activity_exercise_sets", None)
+    if callable(setter):
+        return setter(activity_id, payload)
+
+    url = f"{garmin_client.garmin_connect_activity}/{activity_id}/exerciseSets"
+    return garmin_client.client.put("connectapi", url, json=payload, api=True)
+
+
+def _error_payload(message: str, **extra: Any) -> str:
+    payload = {"success": False, "error": message}
+    payload.update(extra)
+    return json.dumps(payload, indent=2)
 
 
 def register_tools(app):
@@ -753,6 +938,120 @@ def register_tools(app):
             return json.dumps(exercise_sets, indent=2)
         except Exception as e:
             return f"Error retrieving activity exercise sets: {str(e)}"
+
+    @app.tool(
+        annotations=ToolAnnotations(
+            readOnlyHint=True,
+            destructiveHint=False,
+            idempotentHint=True,
+        )
+    )
+    async def preview_activity_exercise_name_changes(
+        activity_id: Union[int, str], changes: List[Dict[str, Any]]
+    ) -> str:
+        """Preview strength exercise category/name changes without writing to Garmin.
+
+        Args:
+            activity_id: ID of the strength activity to preview
+            changes: List of changes with set_index, exercise_index, category, name
+        """
+        try:
+            activity_id = int(activity_id)
+        except (TypeError, ValueError):
+            return _error_payload("activity_id must be an integer")
+
+        payload = garmin_client.get_activity_exercise_sets(activity_id)
+        payload_hash = _payload_sha256(payload)
+
+        try:
+            _changed_payload, diff = _apply_exercise_name_changes(payload, changes)
+        except ValueError as exc:
+            return _error_payload(str(exc), activity_id=activity_id)
+
+        return json.dumps(
+            {
+                "success": True,
+                "activity_id": activity_id,
+                "payload_sha256": payload_hash,
+                "changed_count": len(diff),
+                "diff": diff,
+            },
+            indent=2,
+        )
+
+    @app.tool(
+        annotations=ToolAnnotations(
+            readOnlyHint=False,
+            destructiveHint=True,
+            idempotentHint=False,
+        )
+    )
+    async def apply_activity_exercise_name_changes(
+        activity_id: Union[int, str],
+        changes: List[Dict[str, Any]],
+        expected_payload_sha256: str,
+        confirm: bool,
+    ) -> str:
+        """Apply strength exercise category/name changes with hash confirmation.
+
+        Args:
+            activity_id: ID of the strength activity to update
+            changes: List of changes with set_index, exercise_index, category, name
+            expected_payload_sha256: SHA-256 returned by preview for the source payload
+            confirm: Must be true to write changes to Garmin
+        """
+        if confirm is not True:
+            return json.dumps(
+                {
+                    "success": False,
+                    "activity_id": activity_id,
+                    "confirmed": False,
+                    "message": "confirm must be true; no changes were written",
+                },
+                indent=2,
+            )
+
+        try:
+            activity_id = int(activity_id)
+        except (TypeError, ValueError):
+            return _error_payload("activity_id must be an integer")
+
+        payload = garmin_client.get_activity_exercise_sets(activity_id)
+        payload_hash = _payload_sha256(payload)
+        if payload_hash != expected_payload_sha256:
+            return _error_payload(
+                "stale update: current payload SHA-256 does not match expected_payload_sha256",
+                activity_id=activity_id,
+                expected_payload_sha256=expected_payload_sha256,
+                current_payload_sha256=payload_hash,
+            )
+
+        try:
+            changed_payload, diff = _apply_exercise_name_changes(payload, changes)
+        except ValueError as exc:
+            return _error_payload(
+                str(exc),
+                activity_id=activity_id,
+                payload_sha256=payload_hash,
+            )
+
+        backup_path = _write_exercise_sets_backup(activity_id, payload)
+        _set_activity_exercise_sets(activity_id, changed_payload)
+        verification_payload = garmin_client.get_activity_exercise_sets(activity_id)
+        verification = _verify_exercise_name_changes(verification_payload, diff)
+
+        return json.dumps(
+            {
+                "success": verification["verified"],
+                "activity_id": activity_id,
+                "payload_sha256": payload_hash,
+                "backup_path": backup_path,
+                "changed_count": len(diff),
+                "diff": diff,
+                "verification": verification,
+            },
+            indent=2,
+        )
 
     @app.tool()
     async def count_activities() -> str:
